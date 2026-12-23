@@ -56,7 +56,7 @@ This module establishes the boot, logging, fault-telemetry, and memory-protectio
 ### 1. Build & Verify Vector Table
 ```bash
 make
-arm-none-eabi-objdump -s -j .vectors firmware.elf
+rm-none-eabi-gdb -nx firmware.elf (monitor reset halt / load / monitor reset run) + cat /dev/ttyHS1
 ```
 Confirm offset `0x00` holds `_estack` (top of SRAM) and offset `0x04` holds `_reset | 1` (odd address with Thumb bit set).
 
