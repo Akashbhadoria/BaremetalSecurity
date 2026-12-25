@@ -1,123 +1,63 @@
-# Day 5: Signed Boot and Anti-Rollback (STM32U585, Arduino UNO Q)
+# Day 5 — Signed Boot and Anti-Rollback (STM32U585)
 
-BOOT verifies the APP image (SHA-256, Ed25519 signature, security counter) before jumping to it.
+Two-stage boot on the **STM32U585** (Cortex-M33) with a 1 KB signed image header (`struct img_hdr`), SHA-256 payload integrity check, **Ed25519** signature verification via Monocypher 4.0.2, and a non-volatile monotonic security counter check before jumping to `APP`[cite: 1, 2, 3, 4, 5, 9].
 
-## Flash layout (Bank 1; Bank 2 untouched)
+## Flash & SRAM Layout
 
-| Region       | Address      | Size   |
-|--------------|--------------|--------|
-| BOOT         | `0x08000000` | 32 KB  |
-| Image header | `0x08008000` | 1 KB   |
-| APP payload  | `0x08008400` | 479 KB |
-| NV counter   | `0x080F8000` | 8 KB   |
+Bank 2 (`0x08100000`) is left untouched[cite: 6].
 
-The 1 KB header keeps the APP vector table aligned for VTOR.
+| Region | Address Range | Notes | Source |
+| :--- | :--- | :--- | :--- |
+| `BOOT` | `0x08000000`–`0x08007FFF` (32 KB) | `boot.elf` / `boot.bin`[cite: 1, 6, 9] |
+| `APP` Header | `0x08008000`–`0x080083FF` (1 KB) | `struct img_hdr` (`IMG_HDR_SIZE = 0x400`)[cite: 2, 4] |
+| `APP` Payload | `0x08008400`–`0x0807FFFF` | `app.elf` / `app.bin`, `VTOR = 0x08008400`[cite: 2, 3, 4, 9] |
+| `NV_COUNTER_ADDR` | `0x080F8000` | Bank 1 page 124; erased `0xFFFFFFFF` reads as `0`[cite: 3, 4] |
+| `.shared` Mailbox | `0x20000000` (16 B) | `s_boot_magic` (`RECOVERY_MAGIC = 0xB00710AD`)[cite: 1, 2, 6] |
+| Main SRAM | `0x20000010`–`0x2002FFFF` | `_estack = 0x20030000` (`LENGTH = 0x2FFF0`)[cite: 1, 2] |
 
-## Image header
+## Header & Signing Format
 
-| Offset | Field              | Size |
-|--------|--------------------|------|
-| 0x00   | magic `0x96F3B83D` | 4    |
-| 0x04   | hdr_size `0x400`   | 4    |
-| 0x08   | img_size           | 4    |
-| 0x0C   | security_counter   | 4    |
-| 0x10   | sha256             | 32   |
-| 0x30   | sig (Ed25519)      | 64   |
+`image_hdr.h` defines a 112-byte packed `struct img_hdr` placed at the start of the `0x400`-byte header region[cite: 4]:
 
-- `sha256 = SHA-256(header[0..15] || payload)`
-- `sig = Ed25519(header[0..15] || sha256)`
+- `magic` (`0x96F3B83D`), `hdr_size` (`0x400`), `img_size`, `security_counter` — 16-byte prefix (`IMG_PREFIX_LEN`)[cite: 4, 5]
+- `sha256[32]` — `SHA-256(header[0..15] || payload)`[cite: 3, 4, 5]
+- `sig[64]` — `Ed25519(header[0..15] || sha256)` verified with `ed25519_pubkey` from `pubkey.h`[cite: 3, 4, 5]
 
-## Verification order
+`pack_image.py` checks that the `APP` reset vector falls in `[0x08008400, 0x08008400 + len(payload))` before signing[cite: 5].
 
-1. Magic and header size
-2. Image size bounds
-3. SHA-256
-4. Ed25519 signature
-5. Anti-rollback (`security_counter >= min_counter`; erased counter = 0)
-6. APP vector table (SP and reset PC)
+## Boot Verification Flow (`boot.c`)
 
-Any failure drops into UART recovery.
+1. Initialize platform, stack limit (`MSPLIM`), and SRAM `XN` MPU; check `s_boot_magic` or wait 2 s for `'R'` to enter `recovery_mode()`[cite: 3, 6].
+2. Validate `img_hdr` magic, `hdr_size`, and `img_size` (`8 .. APP_END - APP_PAYLOAD`)[cite: 3, 4, 6].
+3. Recompute SHA-256 over the 16-byte prefix and payload, then compare against `hdr->sha256`[cite: 3, 4].
+4. Verify `hdr->sig` with `crypto_ed25519_check()` over `prefix || digest`[cite: 3, 4].
+5. Compare `hdr->security_counter` against `read_min_counter()` at `NV_COUNTER_ADDR`[cite: 3, 4].
+6. Validate the payload vector table (`SP`, Thumb `PC`), run `deinit_before_jump()`, and jump via `arch_jump(APP_PAYLOAD, app_sp, app_pc)`[cite: 3, 4].
 
-## Files
+## Project Files
 
-| File | Purpose |
-|------|---------|
-| `boot.c` | Bootloader with image verification |
-| `app.c`, `common.h`, `boot.ld` | Unchanged from Day 4 |
-| `app.ld` | APP linked at `0x08008400` |
-| `image_hdr.h` | Header definition |
-| `sha256.h` | Header-only SHA-256 |
-| `pack_image.py` | Key generation and image signing |
-| `Makefile` | Fetches Monocypher 4.0.2, builds and signs |
+- `boot.ld` / `app.ld` — Linker scripts (`APP` at `0x08008400`, shared mailbox at `0x20000000`)[cite: 1, 2]
+- `common.h` — STM32U585 register definitions, UART/LED helpers, MPU/clock setup[cite: 6]
+- `image_hdr.h` — Header layout, addresses, and `_Static_assert` checks[cite: 4]
+- `sha256.h` — Header-only SHA-256 implementation[cite: 8]
+- `boot.c` — Bootloader, verification, teardown, jump, and recovery console[cite: 3]
+- `app.c` — Application with SysTick LED blink, `'!'` recovery reset, and `'f'` SRAM `XN` fault test[cite: 7]
+- `pack_image.py` — Host CLI for `keygen`, `pubkey` (`pubkey.h`), and `pack` (requires `cryptography`)[cite: 5]
+- `Makefile` — Fetches Monocypher 4.0.2 sources and builds `boot.bin` and `app_signed.bin`[cite: 9]
 
-## Build (Arch Linux)
+## Build & Test Commands
 
-```sh
-sudo pacman -S --needed arm-none-eabi-gcc arm-none-eabi-binutils \
-    arm-none-eabi-newlib arm-none-eabi-gdb make curl python android-tools
-python -m venv .venv && source .venv/bin/activate
-pip install cryptography
-make clean && make SEC_CNT=1
-make tamper nv2.bin
-```
+```bash
+make                # fetches Monocypher 4.0.2, generates key.pem/pubkey.h, builds boot.bin & app_signed.bin
+SEC_CNT=2 make      # pack with security_counter = 2
+make tamper         # produces app_tampered.bin (1-bit flip at offset 0x410)
+make nv2.bin        # 16-byte quad-word counter image (= 2) for rollback tests
+make clean          # removes *.elf, *.bin, *.map, *.o
+```[cite: 5, 9]
 
-`key.pem` is generated on the first build. **Never commit it.** `pubkey.h` is generated from it and compiled into BOOT, so a new key means reflashing BOOT.
+Recovery console commands over UART: `H` (help), `V` (version), `F` (flash/counter info), `M` (dump `0x081FE000`), `X` (reset), `Q` (boot app)[cite: 3, 6].
 
-## Flash
+## Notes
 
-```sh
-adb push app_signed.bin app_tampered.bin nv2.bin /home/arduino/
-adb forward tcp:3333 tcp:3333
-adb shell arduino-debug
-```
-
-In `arm-none-eabi-gdb boot.elf`:
-
-```
-target remote :3333
-monitor reset halt
-load
-monitor flash write_image erase /home/arduino/app_signed.bin 0x08008000 bin
-monitor reset run
-```
-
-## UART console (on the board)
-
-```sh
-sudo systemctl stop arduino-router
-stty -F /dev/ttyHS1 115200 raw -echo -crtscts -hupcl && cat /dev/ttyHS1
-```
-
-## Tests
-
-| Test | How | Expected | Status |
-|------|-----|----------|--------|
-| Good image | Flash `app_signed.bin` | `Image OK` | Passed |
-| Tampered payload | Flash `app_tampered.bin` | `SHA-256 mismatch` | Passed |
-| Bad signature | Flip a byte at offset `0x30`, flash | `bad Ed25519 signature` | Not run |
-| Rollback | Write `nv2.bin` to `0x080F8000` | `rollback 1 < min 2` | Not run |
-
-Reset the counter after the rollback test:
-
-```
-monitor reset halt
-monitor flash erase_address 0x080F8000 0x2000
-monitor reset run
-```
-
-## Verified output
-
-```
-[BOOT] day05-v1 clk=160000000 VTOR=0x08000000 shared=0x20000000
-[BOOT] Image OK (sec_cnt=1, size=3052)
-[BOOT] Jumping -> VTOR=0x08008400 SP=0x20030000 PC=0x08008b11
-[APP] day04-v1 running! clk=160000000 VTOR=0x08008400 shared=0x20000000
-```
-
-The APP banner still reads `day04-v1` because `app.c` is unchanged.
-
-## Limitations
-
-- BOOT reads the NV counter but never advances it.
-- The counter page and BOOT are not write protected, so the APP could erase them.
-- Production use needs a protected counter and WRP/HDP on BOOT. Option bytes were not modified here.
+- `Makefile` sets `ARCH = -mcpu=cortex-m33 -mthumb -mfloat-abi=soft`, whereas `app.c` uses `platform_init()` from `common.h` (verify ABI consistency with your toolchain/debug setup)[cite: 6, 7, 9].
+- `key.pem` is created with mode `0600`; keep private keys out of version control[cite: 5].
